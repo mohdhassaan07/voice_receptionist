@@ -1,0 +1,24 @@
+[project]
+name = "voice-ai"
+version = "0.1.0"
+description = "Real-time Gemini Live voice assistant with a FastAPI WebSocket server"
+readme = "README.md"
+authors = [
+    { name = "mohdhassaan07", email = "mohdhassaan837@gmail.com" }
+]
+requires-python = ">=3.14"
+dependencies = [
+    "dotenv>=0.9.9",
+    "fastapi>=0.168.4",
+    "google-genai>=3.12.0",
+    "sounddevice>=0.5.6",
+    "uvicorn>=0.58.0",
+    "websockets>=17.4",
+]
+
+[project.scripts]
+voice-ai = "voice_ai.server:main"
+
+[build-system]
+requires = ["uv_build>=0.13.6,<0.14.0"]
+build-backend = "uv_build"
