@@ -115,7 +115,7 @@ async def converse(send_audio: SendAudio, events: Events) -> bool:
                         player = None
                         microphone = tasks.create_task(
                             stream_microphone(send_audio))
-                elif etype in ("interaction.requires_reconnection", "reconnecting"):
+                elif etype == "reconnecting":
                     print("Reconnecting to the same conversation...")
                     reconnect = True
                     break
