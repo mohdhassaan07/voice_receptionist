@@ -1,6 +1,7 @@
 import asyncio
 import unittest
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -9,6 +10,7 @@ from fastapi import WebSocketDisconnect
 from fastapi.testclient import TestClient
 from google.genai import interactions
 
+from voice_ai.database.appointments import CLINIC_TZ, Slot
 from voice_ai.server import MAX_CHUNK_BYTES, app
 
 
@@ -21,6 +23,8 @@ class FakeSession:
 
     async def send(self, event):
         self.sent.append(event)
+        if isinstance(event, str) or event["event_type"] == "function_result":
+            return
         self.events.put_nowait(interactions.OutputAudioStreamAppend(data=event["data"]))
         self.events.put_nowait(interactions.InteractionStatusUpdate(
             interaction_id="private", status="idle", continuation_token="secret"
@@ -65,7 +69,8 @@ class ServerTests(unittest.TestCase):
             # TestClient cancels the ASGI task on context exit. Wait for cleanup first.
             ws.close()
             self.assertTrue(session.cancelled.wait(2))
-        self.assertEqual(session.sent[0], {"event_type": "input.audio.append", "data": "AQI="})
+        self.assertIsInstance(session.sent[0], str)
+        self.assertEqual(session.sent[1], {"event_type": "input.audio.append", "data": "AQI="})
         session.cancel.assert_awaited_once()
 
     def test_transcripts_and_interruption(self):
@@ -99,6 +104,51 @@ class ServerTests(unittest.TestCase):
         self.create.assert_awaited_once()
         self.sessions[0].cancel.assert_not_awaited()
         self.sessions[1].cancel.assert_awaited_once()
+
+    def test_booking_requires_confirmation_and_returns_result_to_gemini(self):
+        session = self.sessions[0]
+        session.events.put_nowait(interactions.FunctionInvocation(
+            name="book_appointment", call_id="call_1",
+            arguments={"option_id": "slot_1", "patient_name": "Test",
+                       "phone": "9000000001", "confirmed": False},
+        ))
+        session.events.put_nowait(SimpleNamespace(event_type="interaction.completed"))
+        with self.client.websocket_connect("/ws") as ws:
+            self.assertEqual(ws.receive_json()["event_type"], "ready")
+            self.assertEqual(ws.receive()["code"], 1000)
+        result = session.sent[1]
+        self.assertEqual(result["call_id"], "call_1")
+        self.assertEqual(result["result"], {"booked": False, "error": "confirmation_required"})
+
+    def test_offer_survives_reconnect_for_confirmed_booking(self):
+        first, second = self.sessions[0], FakeSession()
+        self.sessions.append(second)
+        start = datetime(2030, 1, 7, 11, tzinfo=CLINIC_TZ)
+        slot = Slot(1, "Test Dentist", 1, "Root Canal", start, start + timedelta(hours=1))
+        first.events.put_nowait(interactions.FunctionInvocation(
+            name="check_availability", call_id="check",
+            arguments={"date": "2030-01-07", "time": "11:00", "service_type": "Root Canal"},
+        ))
+        first.events.put_nowait(interactions.ReconnectionRequiredEvent())
+        second.events.put_nowait(interactions.FunctionInvocation(
+            name="book_appointment", call_id="book",
+            arguments={"option_id": "slot_1", "patient_name": "Test",
+                       "phone": "9000000001", "confirmed": True},
+        ))
+        second.events.put_nowait(SimpleNamespace(event_type="interaction.completed"))
+        with (
+            patch("voice_ai.tools.book_appointment.lookup_slot", return_value=slot),
+            patch("voice_ai.tools.book_appointment.reserve", return_value={"booked": True}) as reserve,
+            self.client.websocket_connect("/ws") as ws,
+        ):
+            for kind in ("ready", "reconnecting", "ready"):
+                self.assertEqual(ws.receive_json()["event_type"], kind)
+            self.assertEqual(ws.receive()["code"], 1000)
+        self.assertEqual(first.sent[1]["result"]["option_id"], "slot_1")
+        reserve.assert_called_once()
+        self.assertEqual(reserve.call_args.args[-1], slot)
+        self.assertEqual(second.sent[0]["call_id"], "book")
+        self.assertEqual(second.sent[0]["result"], {"booked": True})
 
     def test_invalid_audio(self):
         for data, code in (("text", 1003), (b"", 1007), (b"x", 1007),

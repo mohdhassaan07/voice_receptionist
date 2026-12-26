@@ -5,10 +5,13 @@ service. A dentist can see one patient at a time. If two dentists share a
 single chair, model the chair as another bookable resource before accepting
 parallel visits.
 
-The proposed [PostgreSQL schema](appointment-schema.sql) seeds the three
-services from [clinic.yaml](../src/voice_ai/knowledge/clinic.yaml). Staff must
-supply the dentist roster, services each dentist offers, and weekly shifts.
-Until then, Mojo should say the schedule is unavailable and offer staff help.
+The [PostgreSQL schema](../src/voice_ai/database/appointment-schema.sql) seeds the three
+services from [clinic.yaml](../src/voice_ai/knowledge/clinic.yaml). The optional
+[development seed](../src/voice_ai/database/appointment-seed.sql) adds fictional
+dentists and schedules. Use the clinic's actual roster before taking real calls.
+
+The server reads `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER` and `DB_PASSWORD`
+from the environment or `.env`. Restart it after editing clinic hours.
 
 ## What belongs in each table
 
@@ -32,11 +35,9 @@ erDiagram
 | `schedule_blocks` | One-off leave, holidays or meetings | A null dentist ID blocks everyone. |
 | `appointments` | Patient, dentist, service, actual interval, status and references | Store both ends so later duration changes preserve existing visits. |
 
-Keep the address, phone, payment methods, opening hours and general policies
-in YAML. Have the server read the hours and policies as structured values.
-After importing the services, use the database for service names and durations
-in both the voice prompt and booking logic. Remove the duplicate YAML list
-when integrating. The model should never calculate the end time.
+The voice prompt uses the clinic YAML. Keep the service names there in sync
+with PostgreSQL. Python reads opening hours from YAML and computes the end
+time from the stored service duration.
 
 ## How Mojo handles a call
 
@@ -46,23 +47,23 @@ sequenceDiagram
     participant M as Mojo
     participant B as Python booking service
     participant P as PostgreSQL
-    C->>M: Can I get a cleaning Monday morning?
-    M->>B: check_availability(service, date, time window)
+    C->>M: Can I get a cleaning Monday at 11 AM?
+    M->>B: check_availability(date, time, service_type)
     B->>P: Read shifts, service duration, blocks and confirmed visits
-    B-->>M: Return up to three available options
-    M-->>C: Offer times and ask which works
-    C->>M: Select a time and give name and contact number
+    B-->>M: Return an available option with its ID
+    M-->>C: Offer the time and ask for contact details
+    C->>M: Give name and contact number
     M-->>C: Read back service, dentist, date and time. Shall I book it?
     C->>M: Yes
-    M->>B: book_appointment(option_id, patient_name, phone)
+    M->>B: book_appointment(option_id, patient_name, phone, confirmed=true)
     B->>P: Recheck and save in one transaction
     alt Commit succeeds
         P-->>B: Confirmed appointment
         B-->>M: Return reference and saved details
         M-->>C: Confirm the time and give the reference
     else Time was taken
-        B-->>M: Return slot_unavailable and fresh options
-        M-->>C: Ask the caller to choose again
+        B-->>M: Return slot_unavailable
+        M-->>C: Ask for another time and check again
     end
 ```
 
@@ -74,13 +75,13 @@ starts on demand. There is no need to fill a table with empty time slots.
 
 1. Find active dentists offering the requested active service. Intersect their
    shifts with the clinic's Monday–Saturday 09:00–20:00 hours. Sunday is closed.
-2. Start with a 30-minute grid for the current services. Skip past times.
-   Add the service duration and require the entire visit to fit one shift
-   and finish by closing time. Filter starts by the caller's preference.
+2. Check one requested start time in 24-hour `HH:MM` format on a `YYYY-MM-DD`
+   date. Reject past times. Require the entire visit to fit within one shift
+   and finish by closing time. Optionally filter by exact `dentist_name`.
 3. Skip any candidate overlapping a clinic block, that dentist's block or
    their confirmed visits. Two intervals overlap when
    `existing_start < candidate_end AND existing_end > candidate_start`.
-4. Return a few choices. Keep each option's ID, dentist, service, duration
+4. Return the first available dentist. Keep the option's ID, dentist, service, duration
    and start in server-side interaction state. An offer reserves nothing.
 
 For example, suppose a dentist works 09:00–13:00 with a root canal booked
@@ -96,15 +97,15 @@ Keep database transactions short. Never hold a lock while waiting for speech.
    UUID per booking intent. Reuse it across retries and reconnects. Keep it
    separate from the human-friendly booking reference and Gemini's tool call ID.
 2. Start a transaction. Look up the request UUID first. For an identical retry,
-   return the existing booking and its current status. Reject mismatched reuse.
+   return the existing confirmed booking. Reject mismatched reuse or a changed status.
 3. Lock the dentist row with `SELECT ... FOR UPDATE`. Recheck the service,
    duration, hours, blocks and appointment conflicts. If details changed,
    ask for a fresh choice. Schedule edits must use the same locking convention.
    For a clinic closure, lock all affected dentists in ID order and flag
    existing bookings for staff review before accepting the closure.
-4. Normalize the phone number. Use a verified patient match or create a new
-   patient. A shared phone alone cannot identify a patient. If the match is
-   ambiguous, ask staff to resolve it without listing other patient names.
+4. Normalize the phone number, assuming +91 for ten local digits. Match on
+   both phone and case-insensitive full name, or create a new patient. Refer
+   multiple matches to staff. This lookup does not verify caller identity.
 5. Insert the confirmed appointment with a unique reference. Commit before
    telling the caller it is booked. Roll back the whole transaction on error.
    On a concurrent conflict, check for a matching request UUID again before
@@ -116,22 +117,21 @@ guard against simultaneous overlapping confirmed visits for a dentist or a
 patient. The interval includes its start and excludes its end. The application
 enforces opening hours, service length and time off across tables.
 
-## Changes to the current Python project
+## Implementation
 
-| File | Proposed responsibility |
+| File | Responsibility |
 | --- | --- |
 | `src/voice_ai/live.py` | Register both tools, declare their parameters and pass session context through the dispatcher. Ask for confirmation before writing. |
-| `src/voice_ai/tools/check_availability.py` | Validate the request and return choices with option IDs. |
-| `src/voice_ai/tools/book_appointment.py` | Replace the unconditional success response with a call to the booking service. |
+| `src/voice_ai/tools/book_appointment.py` | Validate requests, store offers per interaction and run database operations in worker threads. |
 | `src/voice_ai/database/appointments.py` | Share availability rules between search and booking. Own the transaction, conflict handling and retry lookup. |
-| `src/voice_ai/database/connection.py` | Use Psycopg async connections or run the whole synchronous database operation in a worker thread. |
+| `src/voice_ai/database/connection.py` | Open Psycopg connections from the database environment variables. |
 
 Keep options and retry IDs for the lifetime of the interaction, including
 reconnections inside `run_live`. If an option is lost or stale, search again.
 For walk-ins, staff should use the same booking logic so the voice assistant
 sees the visit immediately.
 
-## Changes after booking
+## Future changes after booking
 
 - **Cancel** after verifying the caller and finding the booking by reference.
   Mark it `cancelled` and keep the row. The YAML specifies 24 hours' notice

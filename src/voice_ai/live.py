@@ -3,17 +3,14 @@
 import base64
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import suppress
+from datetime import datetime
 from functools import partial
 
 from dotenv import load_dotenv
 from google import genai
 
-from .tools.book_appointment import book_appointment
-from pathlib import Path
-
-KNOWLEDGE_PATH = (
-    Path(__file__).parent / "knowledge" / "clinic.yaml"
-)
+from .database.appointments import CLINIC_TZ, KNOWLEDGE_PATH
+from .tools.book_appointment import AppointmentTools
 
 
 SAMPLE_RATE = 16_000
@@ -27,28 +24,46 @@ type SessionHandler = Callable[[SendAudio, Events], Awaitable[bool]]
 TOOLS = [
     {
         "type": "function",
-        "name": "book_appointment",
-        "description": "Book an appointment for the customer.",
+        "name": "check_availability",
+        "description": "Check one exact clinic-local time. This does not reserve a visit.",
         "parameters": {
             "type": "object",
-            "properties": {},
+            "properties": {
+                "date": {"type": "string", "description": "Hyderabad date YYYY-MM-DD"},
+                "time": {"type": "string", "description": "Start in 24-hour HH:MM"},
+                "service_type": {"type": "string", "description": "Exact clinic service name"},
+                "dentist_name": {"type": "string", "description": "Optional full dentist name"},
+            },
+            "required": ["date", "time", "service_type"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "book_appointment",
+        "description": "Book an offered time only after explicit caller confirmation.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "option_id": {"type": "string", "description": "From check_availability"},
+                "patient_name": {"type": "string", "description": "Patient's full name"},
+                "phone": {"type": "string", "description": "10 Indian digits or +country code and number"},
+                "confirmed": {"type": "boolean", "description": "Caller explicitly accepted this visit"},
+            },
+            "required": ["option_id", "patient_name", "phone", "confirmed"],
         }
     }
 ]
 
-TOOL_REGISTRY = {
-    "book_appointment": book_appointment
-}
 
-
-async def handle_function_call(session, event):
+async def handle_function_call(session, event, tools: AppointmentTools):
     name = event.name
     arguments = event.arguments or {}
 
-    print(f"Calling tool: {name}")
-
     try:
-        function = TOOL_REGISTRY.get(name)
+        function = {
+            "check_availability": tools.check_availability,
+            "book_appointment": tools.book,
+        }.get(name)
 
         if function is None:
             raise ValueError("Unknown tool")
@@ -76,7 +91,7 @@ async def send_audio(session, chunk: bytes) -> None:
     })
 
 
-async def receive_events(session) -> Events:
+async def receive_events(session, tools: AppointmentTools) -> Events:
     """Keep interaction IDs and continuation tokens on the server."""
     async for event in session.receive():
         kind = event.event_type
@@ -84,7 +99,7 @@ async def receive_events(session) -> Events:
             if event.data:
                 yield base64.b64decode(event.data)
         elif kind == "function_call":
-            await handle_function_call(session, event)
+            await handle_function_call(session, event, tools)
 
         elif kind in (
             "output.transcript.start",
@@ -136,7 +151,16 @@ async def create_interaction(ai):
 
         Business Knowledge: {load_knowledge()}
 
-        Use book_appointment tool only when user explicitly ask to book an appointment and confirm the appointment after booking.
+        The local time in Hyderabad is {datetime.now(CLINIC_TZ):%A, %Y-%m-%d %H:%M %Z}.
+        Ask for the service, date and start time. Use check_availability before offering a visit.
+        If unavailable, ask for another time and check it. Never invent an option ID.
+        For a booking, collect the patient's full name and phone number. Read back the
+        service, dentist, full date and time and ask for explicit confirmation.
+        Only after a yes, call book_appointment with the chosen option_id and confirmed=true.
+        If details change, check again and obtain a new confirmation.
+        Only announce a booking when booked=true and give the booking reference.
+        If booking_unverified, retry once with the SAME option_id and details, then refer
+        to staff if still uncertain. Refer ambiguous patient matches to staff.
         """,
 
         tools=TOOLS,
@@ -158,6 +182,7 @@ async def run_live(handle_session: SessionHandler) -> None:
     with genai.Client(http_options={"api_version": API_VERSION}) as client:
         async with client.aio as ai:
             interaction = await create_interaction(ai)
+            tools = AppointmentTools()
             reconnect = True
             first_connection = True
             while reconnect:
@@ -175,7 +200,7 @@ async def run_live(handle_session: SessionHandler) -> None:
 
                         reconnect = await handle_session(
                             partial(send_audio, session),
-                            receive_events(session)
+                            receive_events(session, tools)
                         )
                     finally:
                         if not reconnect:
