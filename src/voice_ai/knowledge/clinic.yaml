@@ -1,0 +1,30 @@
+clinic:
+  name: Smile Dental Clinic
+  address: MG Road, Hyderabad
+  phone: "+91 1234 567890"
+
+working_hours:
+  monday_to_saturday:
+    open: "09:00"
+    close: "20:00"
+  sunday: closed
+
+services:
+  - name: Teeth Cleaning
+    duration_minutes: 30
+
+  - name: Root Canal
+    duration_minutes: 60
+
+  - name: Dental Implants
+    duration_minutes: 90
+
+payment_methods:
+  - Cash
+  - UPI
+  - Credit Card
+
+policies:
+  walk_in: true
+  cancellation_notice_hours: 24
+  parking_available: true

@@ -8,6 +8,14 @@ from functools import partial
 from dotenv import load_dotenv
 from google import genai
 
+from .tools.book_appointment import book_appointment
+from pathlib import Path
+
+KNOWLEDGE_PATH = (
+    Path(__file__).parent / "knowledge" / "clinic.yaml"
+)
+
+
 SAMPLE_RATE = 16_000
 OUTPUT_RATE = 24_000
 API_VERSION = "v1beta"
@@ -15,6 +23,50 @@ API_VERSION = "v1beta"
 type SendAudio = Callable[[bytes], Awaitable[None]]
 type Events = AsyncIterator[bytes | dict[str, str]]
 type SessionHandler = Callable[[SendAudio, Events], Awaitable[bool]]
+
+TOOLS = [
+    {
+        "type": "function",
+        "name": "book_appointment",
+        "description": "Book an appointment for the customer.",
+        "parameters": {
+            "type": "object",
+            "properties": {},
+        }
+    }
+]
+
+TOOL_REGISTRY = {
+    "book_appointment": book_appointment
+}
+
+
+async def handle_function_call(session, event):
+    name = event.name
+    arguments = event.arguments or {}
+
+    print(f"Calling tool: {name}")
+
+    try:
+        function = TOOL_REGISTRY.get(name)
+
+        if function is None:
+            raise ValueError("Unknown tool")
+
+        result = await function(**arguments)
+        is_error = False
+
+    except Exception:
+        result = {"error": "Tool execution failed"}
+        is_error = True
+
+    await session.send({
+        "event_type": "function_result",
+        "call_id": event.call_id,
+        "name": name,
+        "is_error": is_error,
+        "result": result,
+    })
 
 
 async def send_audio(session, chunk: bytes) -> None:
@@ -31,6 +83,9 @@ async def receive_events(session) -> Events:
         if kind == "output.audio.append":
             if event.data:
                 yield base64.b64decode(event.data)
+        elif kind == "function_call":
+            await handle_function_call(session, event)
+
         elif kind in (
             "output.transcript.start",
             "output.transcript.delta",
@@ -38,7 +93,8 @@ async def receive_events(session) -> Events:
         ):
             yield event.model_dump(
                 mode="json",
-                include={"event_type", "transcript_id", "source", "text", "transcription_type"},
+                include={"event_type", "transcript_id",
+                         "source", "text", "transcription_type"},
                 exclude_none=True,
             )
         elif kind == "interaction.status_update":
@@ -58,11 +114,32 @@ async def receive_events(session) -> Events:
             raise RuntimeError("Gemini Live reported a session error.")
 
 
+def load_knowledge():
+    return KNOWLEDGE_PATH.read_text(encoding="utf-8")
+
+
 async def create_interaction(ai):
     return await ai.interactions.create(
         model="gemini-live-1",
         store=False,
-        system_instruction="You are a helpful, concise voice assistant.",
+        system_instruction=f"""You are Mojo, a voice receptionist at a Dental Clinic. 
+        
+        Rules:
+        - Introduce yourself at the beginning of the call.
+        - Speak in the user's preferred language.
+        - Keep responses short and conversational.
+        - Answer in a way that it should look like you are a part of the clinic and you have some responsibilities for this clinic.
+        - Answer only clinic-related queries.
+        - Never invent prices or appointment availability.
+        - Use the available tools whenever appropriate.
+        - Never provide medical diagnoses.
+
+        Business Knowledge: {load_knowledge()}
+
+        Use book_appointment tool only when user explicitly ask to book an appointment and confirm the appointment after booking.
+        """,
+
+        tools=TOOLS,
         generation_config={
             "thinking_level": "low",
             "speech_config": [{"voice": "Achird", "language": "en-US"}],
@@ -82,17 +159,25 @@ async def run_live(handle_session: SessionHandler) -> None:
         async with client.aio as ai:
             interaction = await create_interaction(ai)
             reconnect = True
+            first_connection = True
             while reconnect:
                 async with ai.interactions.connect(
                     interaction.id, api_version=API_VERSION
                 ) as session:
                     reconnect = False
                     try:
+                        # Automatically trigger the introduction
+                        if first_connection:
+                            await session.send(
+                                "Introduce yourself and greet the caller now."
+                            )
+                            first_connection = False
+
                         reconnect = await handle_session(
-                            partial(send_audio, session), receive_events(session)
+                            partial(send_audio, session),
+                            receive_events(session)
                         )
                     finally:
-                        # Exiting the SDK context alone only detaches the socket.
                         if not reconnect:
                             with suppress(Exception):
                                 await session.cancel()
