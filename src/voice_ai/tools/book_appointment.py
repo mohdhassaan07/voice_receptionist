@@ -2,13 +2,13 @@
 
 import asyncio
 import logging
-import re
 from datetime import datetime
 from uuid import UUID, uuid4
 
 import psycopg
 
 from ..database.appointments import CLINIC_TZ, BookingError, Slot, lookup_slot, reserve
+from .patient import normalize_name, normalize_phone
 
 logger = logging.getLogger(__name__)
 
@@ -21,31 +21,18 @@ def _start(date: str, time: str) -> datetime:
     return start.replace(tzinfo=CLINIC_TZ)
 
 
-def _phone_number(phone: str) -> str:
-    number = re.sub(r"[\s().-]", "", phone) if isinstance(phone, str) else ""
-    if re.fullmatch(r"[0-9]{10}", number):
-        number = "+91" + number
-    if not re.fullmatch(r"\+[1-9][0-9]{7,14}", number) or (
-        number.startswith("+91") and len(number) != 13
-    ):
-        raise BookingError("invalid_phone")
-    return number
-
-
 async def book_appointment(
     date: str, time: str, patient_name: str, service_type: str, phone: str = "",
     *, offered: Slot | None = None, request_id: UUID | None = None,
 ) -> dict:
     """Book a confirmed request, using clinic-local YYYY-MM-DD and HH:MM."""
-    if not isinstance(patient_name, str) or not patient_name.strip():
-        return {"booked": False, "error": "missing_patient_name"}
-    if not isinstance(service_type, str) or not service_type.strip():
-        return {"booked": False, "error": "unknown_service"}
     try:
+        name = normalize_name(patient_name)
+        if not isinstance(service_type, str) or not service_type.strip():
+            return {"booked": False, "error": "unknown_service"}
         return await asyncio.to_thread(
-            reserve, _start(date, time), service_type.strip(
-            ), " ".join(patient_name.split()),
-            _phone_number(phone), request_id or uuid4(), offered,
+            reserve, _start(date, time), service_type.strip(), name,
+            normalize_phone(phone), request_id or uuid4(), offered,
         )
     except BookingError as exc:
         return {"booked": False, "error": str(exc)}

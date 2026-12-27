@@ -9,9 +9,35 @@ import psycopg
 
 from voice_ai.database.appointments import CLINIC_TZ, KNOWLEDGE_PATH
 from voice_ai.tools.book_appointment import AppointmentTools, book_appointment
+from voice_ai.tools.cancel_appointment import cancel_appointment
 
 
 class BookingInputs(unittest.IsolatedAsyncioTestCase):
+    async def test_cancellation_requires_confirmation_and_valid_details(self):
+        ref = "APT-012345ABCD"
+        with patch("voice_ai.database.appointments.get_connection") as connect:
+            for args, error in (
+                ((ref, "Test", "9000000001"), "confirmation_required"),
+                ((ref, "Test", "9000000001", "true"), "confirmation_required"),
+                (("APT-123", "Test", "9000000001", True), "invalid_booking_ref"),
+                ((ref, " ", "9000000001", True), "missing_patient_name"),
+                ((ref, "Test", "123", True), "invalid_phone"),
+            ):
+                with self.subTest(error=error):
+                    result = await cancel_appointment(*args)
+                    self.assertEqual(result, {"cancelled": False, "error": error})
+            connect.assert_not_called()
+
+    async def test_cancellation_database_error_does_not_claim_success(self):
+        with (
+            patch("voice_ai.database.appointments.get_connection",
+                  side_effect=psycopg.OperationalError("private details")),
+            self.assertLogs("voice_ai.tools.cancel_appointment") as logs,
+        ):
+            result = await cancel_appointment("APT-012345ABCD", "Test", "9000000001", True)
+        self.assertEqual(result, {"cancelled": False, "error": "cancellation_unverified"})
+        self.assertNotIn("private details", str(logs.output))
+
     async def test_invalid_requests_never_open_a_connection(self):
         with patch("voice_ai.database.appointments.get_connection") as connect:
             for date, phone, error in (
@@ -46,6 +72,46 @@ class BookingDatabase(unittest.IsolatedAsyncioTestCase):
         today = datetime.now(CLINIC_TZ).date()
         self.monday = today + timedelta(days=8 - today.isoweekday())
         self.tools = AppointmentTools()
+
+    async def test_cancellation_matches_patient_and_releases_slot_once(self):
+        day = (self.monday + timedelta(days=7)).isoformat()
+        args = (day, "11:00", "Test One", "Root Canal", "9000000001")
+        ref = (await book_appointment(*args))["booking_ref"]
+        for name, phone in (("Test Two", "9000000001"), ("Test One", "9000000002")):
+            result = await cancel_appointment(ref, name, phone, True)
+            self.assertEqual(result, {"cancelled": False, "error": "appointment_not_found"})
+        self.assertEqual((await book_appointment(*args))["error"], "slot_unavailable")
+
+        async def retry():
+            return await cancel_appointment(
+                ref.lower().replace("-", " "), " test  ONE ", "+91 90000 00001", True,
+            )
+
+        expected = {"cancelled": True, "booking_ref": ref}
+        self.assertEqual(await asyncio.gather(retry(), retry()), [expected, expected])
+        self.assertTrue((await book_appointment(*args))["booked"])
+        self.assertEqual(await retry(), expected)
+        rows = self.db.execute("SELECT status FROM appointments ORDER BY id").fetchall()
+        self.assertEqual(rows, [("cancelled",), ("confirmed",)])
+
+    async def test_cancellation_status_and_notice_cutoff(self):
+        day = self.monday + timedelta(days=7)
+        start = datetime.combine(day, datetime.min.time(), CLINIC_TZ) + timedelta(hours=11)
+        visit = await book_appointment(day.isoformat(), "11:00", "Test", "Root Canal", "9000000001")
+        args = (visit["booking_ref"], "Test", "9000000001", True)
+        with patch("voice_ai.database.appointments.datetime") as clock:
+            for status, hours, error in (
+                ("no_show", 48, "appointment_not_cancellable"),
+                ("completed", 48, "appointment_not_cancellable"),
+                ("confirmed", -1, "appointment_not_cancellable"),
+                ("confirmed", 23, "late_cancellation_needs_staff"),
+            ):
+                self.db.execute("UPDATE appointments SET status = %s", (status,))
+                clock.now.return_value = start - timedelta(hours=hours)
+                self.assertEqual(await cancel_appointment(*args), {"cancelled": False, "error": error})
+                self.assertEqual(self.db.execute("SELECT status FROM appointments").fetchone(), (status,))
+            clock.now.return_value = start - timedelta(hours=24)
+            self.assertTrue((await cancel_appointment(*args))["cancelled"])
 
     async def test_shift_blocks_duration_and_clinic_hours(self):
         for days, start, service, error in (

@@ -39,8 +39,8 @@ class Slot:
 
 
 @cache
-def _clinic_hours():
-    return yaml.safe_load(KNOWLEDGE_PATH.read_text(encoding="utf-8"))["working_hours"]
+def _clinic_config():
+    return yaml.safe_load(KNOWLEDGE_PATH.read_text(encoding="utf-8"))
 
 
 def _find_slot(conn, start, service_type, dentist_name=None, offered=None):
@@ -56,8 +56,8 @@ def _find_slot(conn, start, service_type, dentist_name=None, offered=None):
         raise BookingError("unknown_service")
     service_id, service_name, minutes = service
     end = start + timedelta(minutes=minutes)
-    hours = _clinic_hours()["sunday" if start.isoweekday()
-                            == 7 else "monday_to_saturday"]
+    weekday = "sunday" if start.isoweekday() == 7 else "monday_to_saturday"
+    hours = _clinic_config()["working_hours"][weekday]
     if (hours == "closed" or start.date() != end.date()
             or start.time() < time.fromisoformat(hours["open"])
             or end.time() > time.fromisoformat(hours["close"])):
@@ -156,3 +156,32 @@ def reserve(start: datetime, service_type: str, patient_name: str, phone: str,
              slot.start, slot.end),
         )
     return {"booked": True, "booking_ref": reference, **slot.details()}
+
+
+def cancel(booking_ref: str, patient_name: str, phone: str) -> dict:
+    """Lock the matching visit so simultaneous cancellations are safe to retry."""
+    notice = timedelta(hours=_clinic_config()["policies"]["cancellation_notice_hours"])
+    with get_connection() as conn:
+        visit = conn.execute(
+            """SELECT a.id, a.status, a.starts_at
+               FROM appointments a JOIN patients p ON p.id = a.patient_id
+               WHERE a.booking_ref = %s AND lower(p.full_name) = lower(%s)
+                 AND p.phone_e164 = %s
+               FOR UPDATE OF a""",
+            (booking_ref, patient_name, phone),
+        ).fetchone()
+        if not visit:
+            raise BookingError("appointment_not_found")
+        appointment_id, status, start = visit
+        if status == "cancelled":
+            return {"cancelled": True, "booking_ref": booking_ref}
+        now = datetime.now(CLINIC_TZ)
+        if status != "confirmed" or start <= now:
+            raise BookingError("appointment_not_cancellable")
+        if start - now < notice:
+            raise BookingError("late_cancellation_needs_staff")
+        conn.execute(
+            "UPDATE appointments SET status = 'cancelled' WHERE id = %s",
+            (appointment_id,),
+        )
+    return {"cancelled": True, "booking_ref": booking_ref}

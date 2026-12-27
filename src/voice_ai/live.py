@@ -11,6 +11,7 @@ from google import genai
 
 from .database.appointments import CLINIC_TZ, KNOWLEDGE_PATH
 from .tools.book_appointment import AppointmentTools
+from .tools.cancel_appointment import cancel_appointment
 
 
 SAMPLE_RATE = 16_000
@@ -50,8 +51,23 @@ TOOLS = [
                 "confirmed": {"type": "boolean", "description": "Caller explicitly accepted this visit"},
             },
             "required": ["option_id", "patient_name", "phone", "confirmed"],
-        }
-    }
+        },
+    },
+    {
+        "type": "function",
+        "name": "cancel_appointment",
+        "description": "Cancel an existing visit only after explicit caller confirmation.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "booking_ref": {"type": "string", "description": "Booking reference, e.g. APT-0123456789"},
+                "patient_name": {"type": "string", "description": "Patient's full name on the booking"},
+                "phone": {"type": "string", "description": "Contact number used for the booking"},
+                "confirmed": {"type": "boolean", "description": "Caller explicitly confirmed cancellation"},
+            },
+            "required": ["booking_ref", "patient_name", "phone", "confirmed"],
+        },
+    },
 ]
 
 
@@ -63,6 +79,7 @@ async def handle_function_call(session, event, tools: AppointmentTools):
         function = {
             "check_availability": tools.check_availability,
             "book_appointment": tools.book,
+            "cancel_appointment": cancel_appointment,
         }.get(name)
 
         if function is None:
@@ -137,8 +154,8 @@ async def create_interaction(ai):
     return await ai.interactions.create(
         model="gemini-live-1",
         store=False,
-        system_instruction=f"""You are Mojo, a voice receptionist at a Dental Clinic. 
-        
+        system_instruction=f"""You are Mojo (Male), a voice receptionist at a Dental Clinic.
+
         Rules:
         - Introduce yourself at the beginning of the call.
         - Speak in the user's preferred language.
@@ -152,8 +169,8 @@ async def create_interaction(ai):
         Business Knowledge: {load_knowledge()}
 
         The local time in Hyderabad is {datetime.now(CLINIC_TZ):%A, %Y-%m-%d %H:%M %Z}.
-        Ask for the service, date and start time. Use check_availability before offering a visit.
-        If unavailable, ask for another time and check it. Never invent an option ID.
+        For new bookings, ask for the service, date and start time. Use check_availability before offering a visit.
+        If unavailable, suggest another time or day after checking it. Never invent an option ID.
         For a booking, collect the patient's full name and phone number. Read back the
         service, dentist, full date and time and ask for explicit confirmation.
         Only after a yes, call book_appointment with the chosen option_id and confirmed=true.
@@ -161,6 +178,16 @@ async def create_interaction(ai):
         Only announce a booking when booked=true and give the booking reference.
         If booking_unverified, retry once with the SAME option_id and details, then refer
         to staff if still uncertain. Refer ambiguous patient matches to staff.
+
+        For cancellation, collect the booking reference, patient's full name and phone
+        used for the booking. Never guess a reference. Read it back and ask whether
+        to cancel that visit. Only after an explicit yes, call cancel_appointment
+        with confirmed=true. If any details change, confirm again.
+        Only announce cancellation when cancelled=true. If appointment_not_found,
+        ask the caller to recheck the details without revealing which field differed.
+        If cancellation_unverified, retry once with the same details.
+        Refer late cancellations, non-cancellable visits, missing references and
+        unresolved requests to clinic staff. Do not promise a waiver or a refund.
         """,
 
         tools=TOOLS,

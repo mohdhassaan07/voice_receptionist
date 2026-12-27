@@ -11,7 +11,7 @@ services from [clinic.yaml](../src/voice_ai/knowledge/clinic.yaml). The optional
 dentists and schedules. Use the clinic's actual roster before taking real calls.
 
 The server reads `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER` and `DB_PASSWORD`
-from the environment or `.env`. Restart it after editing clinic hours.
+from the environment or `.env`. Restart it after editing clinic hours or cancellation policy.
 
 ## What belongs in each table
 
@@ -117,13 +117,30 @@ guard against simultaneous overlapping confirmed visits for a dentist or a
 patient. The interval includes its start and excludes its end. The application
 enforces opening hours, service length and time off across tables.
 
+### Cancel an appointment
+
+Mojo asks for the booking reference, patient's full name and phone used to book.
+It reads back the reference and waits for an explicit yes before calling
+`cancel_appointment(booking_ref, patient_name, phone, confirmed=true)`.
+The three details must match the same visit. This check does not prove ownership
+of the phone. Refer callers without a reference to staff.
+
+The transaction locks the matching appointment and checks the notice period in
+`policies.cancellation_notice_hours`. With the current 24-hour policy, exactly
+24 hours qualifies. Later requests go to staff. Only future confirmed visits can
+change to `cancelled`. The row stays in the history and the slot becomes available
+again. A retry for the same cancelled visit returns success without changing any
+other appointment.
+
 ## Implementation
 
 | File | Responsibility |
 | --- | --- |
-| `src/voice_ai/live.py` | Register both tools, declare their parameters and pass session context through the dispatcher. Ask for confirmation before writing. |
+| `src/voice_ai/live.py` | Register appointment tools and ask for confirmation before writing. |
 | `src/voice_ai/tools/book_appointment.py` | Validate requests, store offers per interaction and run database operations in worker threads. |
-| `src/voice_ai/database/appointments.py` | Share availability rules between search and booking. Own the transaction, conflict handling and retry lookup. |
+| `src/voice_ai/tools/cancel_appointment.py` | Require confirmation, normalize the reference and run cancellation in a worker thread. |
+| `src/voice_ai/tools/patient.py` | Normalize names and phone numbers for booking and cancellation. |
+| `src/voice_ai/database/appointments.py` | Handle availability, booking and cancellation transactions, including retries. |
 | `src/voice_ai/database/connection.py` | Open Psycopg connections from the database environment variables. |
 
 Keep options and retry IDs for the lifetime of the interaction, including
@@ -133,10 +150,6 @@ sees the visit immediately.
 
 ## Future changes after booking
 
-- **Cancel** after verifying the caller and finding the booking by reference.
-  Mark it `cancelled` and keep the row. The YAML specifies 24 hours' notice
-  without saying what happens inside that window. Refer late requests to staff
-  until the clinic defines the rule.
 - **Reschedule** after verification and confirmation. Recheck the new time and
   update the existing appointment in one transaction. A failed change leaves
   the original visit intact. Keep the same booking reference.

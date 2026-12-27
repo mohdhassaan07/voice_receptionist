@@ -120,6 +120,28 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(result["call_id"], "call_1")
         self.assertEqual(result["result"], {"booked": False, "error": "confirmation_required"})
 
+    def test_cancel_appointment_is_registered_and_returns_result_to_gemini(self):
+        session = self.sessions[0]
+        ref = "APT-012345ABCD"
+        session.events.put_nowait(interactions.FunctionInvocation(
+            name="cancel_appointment", call_id="cancel",
+            arguments={"booking_ref": ref, "patient_name": "Test",
+                       "phone": "9000000001", "confirmed": True},
+        ))
+        session.events.put_nowait(SimpleNamespace(event_type="interaction.completed"))
+        expected = {"cancelled": True, "booking_ref": ref}
+        with (
+            patch("voice_ai.tools.cancel_appointment.cancel", return_value=expected) as cancel,
+            self.client.websocket_connect("/ws") as ws,
+        ):
+            self.assertEqual(ws.receive_json()["event_type"], "ready")
+            self.assertEqual(ws.receive()["code"], 1000)
+        tools = self.create.call_args.kwargs["tools"]
+        self.assertIn("cancel_appointment", [tool["name"] for tool in tools])
+        cancel.assert_called_once_with(ref, "Test", "+919000000001")
+        self.assertEqual(session.sent[1]["call_id"], "cancel")
+        self.assertEqual(session.sent[1]["result"], expected)
+
     def test_offer_survives_reconnect_for_confirmed_booking(self):
         first, second = self.sessions[0], FakeSession()
         self.sessions.append(second)
